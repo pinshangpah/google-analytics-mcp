@@ -5,14 +5,40 @@ unset CLOUDSDK_RUN_REGION
 set +x
 cd "$(dirname "$0")"
 test -f Dockerfile
-read -rp 'Google Cloud project ID (billing enabled): ' project
+case "${1:-}" in
+  ""|--status) ;;
+  *) echo "Usage: bash deploy-cloud-run.sh [--status]" >&2; exit 2 ;;
+esac
+default_project=$(gcloud config get-value project 2>/dev/null || true)
+read -rp "Google Cloud project ID [$default_project]: " project
+project=${project:-$default_project}
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || exit 1
 export CLOUDSDK_CORE_PROJECT="$project"
 region=asia-southeast1
 name=ga4-mcp
 runas="$name@$project.iam.gserviceaccount.com"
 secret="$name-web-secret"
+if [[ ${1:-} == --status ]]; then export CLOUDSDK_CORE_DISABLE_PROMPTS=1; fi
 gcloud projects describe "$project" --format='value(name,projectId)'
+if [[ ${1:-} == --status ]]; then
+  # Do not offer to enable APIs or change any settings in diagnostic mode.
+  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+  services=$(gcloud run services list --region="$region" --format='value(metadata.name)') || {
+    echo "Unable to list services. Check project access and Cloud Run API availability."
+    exit 1
+  }
+  if ! grep -Fxq "$name" <<<"$services"; then
+    echo "No $name service found in $region. No changes made."
+    exit 0
+  fi
+  gcloud run services describe "$name" --region="$region" --format=json | jq '{
+    url: .status.url,
+    ready: [.status.conditions[]? | select(.type=="Ready") | .status],
+    config: [.spec.template.spec.containers[0].env[]? |
+      select(.name=="ANALYTICS_MCP_OAUTH" or .name=="ANALYTICS_MCP_ALLOW_WRITE" or .name=="ANALYTICS_MCP_ISSUER_URL") | {name,value}]
+  }'
+  exit 0
+fi
 echo "This creates a read-only Analytics service in Singapore. Cloud charges can apply."
 read -rp 'Type deploy to proceed: ' ok
 [[ $ok == deploy ]] || exit 1
@@ -55,7 +81,9 @@ fi
 gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$builder" --role=roles/run.builder --condition=None >/dev/null
 # Stage only the files needed by the upstream Dockerfile, from the verified revision.
 src=$(mktemp -d)
-git archive f4db7102c6c7d8e5203da2b3bb9d1f128b201279 Dockerfile pyproject.toml README.md LICENSE analytics_mcp | tar -x -C "$src"
+revision=f4db7102c6c7d8e5203da2b3bb9d1f128b201279
+git cat-file -e "$revision^{commit}" 2>/dev/null || git fetch --depth=1 https://github.com/googleanalytics/google-analytics-mcp.git "$revision"
+git archive "$revision" Dockerfile pyproject.toml README.md LICENSE analytics_mcp | tar -x -C "$src"
 gcloud run deploy "$name" --region="$region" --source="$src" --service-account="$runas" \
   --build-service-account="projects/$project/serviceAccounts/$builder" \
   --no-allow-unauthenticated --max-instances=1 --min-instances=0 \
